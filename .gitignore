@@ -15,3 +15,4 @@ napravlenie.pdf
 # виртуальное окружение, если создаете его
 venv/
 .venv/
+catboost_info/

@@ -1,10 +1,9 @@
-import flet as ft
-import asyncio
 import joblib
 import os
 from datetime import datetime, timedelta
 from catboost import CatBoostClassifier
 from fpdf import FPDF
+import flet as ft
 from knowledge_base import KNOWLEDGE, EXPLANATIONS, get_empathy
 from triage import fix_typos, get_gender, get_age, get_topics, get_red_flag, check_patient
 from llm_texts import generate_text
@@ -18,6 +17,16 @@ DANGER = "#DC2626"
 TEXT = "#1F2937"
 MUTED = "#6B7280"
 
+# ассистент не называет лекарства - эта строка добавляется в каждый ответ
+NO_MEDS_LINE = "Подобрать лечение может только врач после осмотра - не принимайте лекарства без назначения."
+
+# слова, по которым понимаем, что пациент просит лекарства
+PILL_WORDS = ["таблет", "лекарств", "выпить", "препарат", "что принять"]
+
+# симптомы, из-за которых у женщины спрашиваем про цикл
+PREG_SYMPTOMS = ["живот", "тошнит", "тошнота", "сонлив", "задержк"]
+
+
 # создание pdf-направления
 def make_pdf(patient, symptoms, doctor, date, time):
     pdf = FPDF()
@@ -29,30 +38,32 @@ def make_pdf(patient, symptoms, doctor, date, time):
     else:
         pdf.set_font("helvetica", size=14)
     pdf.set_font_size(18)
-    pdf.cell(0, 10, txt="НАПРАВЛЕНИЕ", new_x="LMARGIN", new_y="NEXT", align='C')
+    pdf.cell(0, 10, txt="НАПРАВЛЕНИЕ", align="C")
     pdf.ln(10)
     pdf.set_font_size(14)
-    pdf.cell(0, 10, txt="Пациент: " + patient, new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 10, txt="Специальность: " + doctor, new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 10, txt="Дата: " + date + " в " + time, new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 10, txt="Пациент: " + patient)
+    pdf.ln(10)
+    pdf.cell(0, 10, txt="Специальность: " + doctor)
+    pdf.ln(10)
+    pdf.cell(0, 10, txt="Дата: " + date + " в " + time)
+    pdf.ln(10)
     pdf.multi_cell(0, 10, txt="Жалобы: " + symptoms)
     path = os.path.join(os.getcwd(), "napravlenie.pdf")
     pdf.output(path)
     return path
 
-# главный класс: интерфейс чата
+
 class Assistant:
     def __init__(self, page, vectorizer, model):
         self.page = page
         self.vectorizer = vectorizer
         self.model = model
-        self.gender = ""
-        self.age = None          # пока пользователь не назвал возраст - None
-        self.specs = []
-        self.history = []        # что уже писал пациент
-        self.asked_topics = []
-        self.wait_preg = False   # ждем ответ про задержку цикла
-        self.wait_cycle = False  # ждем ответ про месячные у девочки
+        self.gender = ""        # пол пациента
+        self.age = None         # возраст, пока не назван - None
+        self.specs = []         # подобранные врачи
+        self.history = []       # все сообщения пациента
+        self.wait_preg = False  # ждем ответ про задержку цикла
+        self.wait_cycle = False # ждем ответ про месячные у девочки
         self.chat = ft.ListView(expand=True, spacing=15, padding=20, auto_scroll=True)
         self.input = ft.TextField(hint_text="Опишите симптомы...", border=None, expand=True, multiline=True)
         self.book_btn = ft.Button("Записаться к врачу", bgcolor=SUCCESS, color="white", visible=False)
@@ -61,57 +72,68 @@ class Assistant:
 
     # добавление сообщения в чат
     def add_msg(self, text, user=False, loading=False):
+        # обычный цвет пузыря
+        bg = SURFACE
+        color = TEXT
+        border = None
         if user:
-            t = ft.Text(text, size=15, color=TEXT)
-            b = ft.Container(content=t, bgcolor="#E0F2FE", padding=15, border_radius=10, width=550)
-            r = ft.Row([b], alignment="end")
+            bg = "#E0F2FE"
+        if loading:
+            text = "Думаю..."
+        if "ВНИМАНИЕ" in text:
+            bg = "#FEE2E2"
+            color = DANGER
+            border = ft.Border.all(2, DANGER)
+        bubble = ft.Container(content=ft.Text(text, size=15, color=color),
+                              bgcolor=bg, padding=15, border_radius=10, width=550,
+                              border=border)
+        if user:
+            row = ft.Row([bubble], alignment="end")
+        elif loading:
+            ring = ft.ProgressRing(width=16, height=16, color=PRIMARY)
+            bubble = ft.Container(content=ft.Row([ring, ft.Text("Думаю...")]),
+                                  bgcolor=SURFACE, padding=15, border_radius=10, width=550)
+            row = ft.Row([bubble], spacing=10)
         else:
-            if loading:
-                c = ft.Row([ft.ProgressRing(width=16, height=16, color=PRIMARY), ft.Text("Думаю...")])
-                b = ft.Container(content=c, bgcolor=SURFACE, padding=15, border_radius=10, width=550)
-                a = ft.CircleAvatar(content=ft.Icon(ft.Icons.SUPPORT_AGENT, color="white"), bgcolor=PRIMARY, radius=18)
-                r = ft.Row([a, b], spacing=10)
-            else:
-                is_danger = "ВНИМАНИЕ" in text
-                if is_danger:
-                    t = ft.Text(text, size=15, color=DANGER)
-                    b = ft.Container(content=t, bgcolor="#FEE2E2", padding=15, border_radius=10,
-                                     width=550, border=ft.Border.all(2, DANGER))
-                else:
-                    t = ft.Text(text, size=15, color=TEXT)
-                    b = ft.Container(content=t, bgcolor=SURFACE, padding=15, border_radius=10, width=550)
-                a = ft.CircleAvatar(content=ft.Icon(ft.Icons.SUPPORT_AGENT, color="white"), bgcolor=PRIMARY, radius=18)
-                r = ft.Row([a, b], spacing=10)
-        self.chat.controls.append(r)
+            avatar = ft.CircleAvatar(content=ft.Icon(ft.Icons.SUPPORT_AGENT, color="white"),
+                                     bgcolor=PRIMARY, radius=18)
+            row = ft.Row([avatar, bubble], spacing=10)
+        self.chat.controls.append(row)
         self.page.update()
 
     def on_send(self, e=None):
         text = self.input.value
-        if not text:
-            return
-        self.page.run_task(self.process_text, text)
+        if text:
+            self.process_text(text)
+
+    # проверяем, просит ли пациент лекарства
+    def asks_pills(self, text):
+        for word in PILL_WORDS:
+            if word in text:
+                return True
+        return False
 
     # основная обработка сообщения
-    async def process_text(self, text):
-        if not text.strip():
+    def process_text(self, text):
+        text = text.strip()
+        if not text:
             return
         self.input.value = ""
         self.page.update()
         self.add_msg(text, user=True)
         self.add_msg("", loading=True)
-        await asyncio.sleep(0.6)
         self.chat.controls.pop()
         fixed = fix_typos(text)
 
         # запоминаем пол и возраст, если пользователь их назвал
-        g = get_gender(fixed)
-        if g:
-            self.gender = g
-        a = get_age(fixed)
-        if a is not None:
-            self.age = a
+        gender = get_gender(fixed)
+        if gender:
+            self.gender = gender
+        age = get_age(fixed)
+        if age is not None:
+            self.age = age
 
-        # ожидание ответа про месячные у девочки-подростка
+        # ждали ответ про месячные у девочки-подростка
         if self.wait_cycle:
             self.wait_cycle = False
             if "да" in fixed or "идут" in fixed:
@@ -124,7 +146,7 @@ class Assistant:
             self.page.update()
             return
 
-        # ожидание ответа про задержку цикла
+        # ждали ответ про задержку цикла
         if self.wait_preg:
             self.wait_preg = False
             if "да" in fixed or "есть" in fixed or "были" in fixed:
@@ -137,21 +159,15 @@ class Assistant:
             self.page.update()
             return
 
-        # красный флаг - экстренный протокол
+        # красный флаг - экстренный протокол (важнее всего остального)
         flag = get_red_flag(fixed, self.age)
         if flag:
-            self.add_msg("🚨 ВНИМАНИЕ! Обнаружен опасный симптом: " + flag +
+            self.add_msg("ВНИМАНИЕ! Обнаружен опасный симптом: " + flag +
                          "\nПожалуйста, НЕМЕДЛЕННО вызовите скорую (103/112)!")
-            self.page.update()
             return
 
-        # вопрос про таблетки - отказ и направление к врачу, без советов о лекарствах
-        asks_pills = False
-        pill_words = ["таблет", "лекарств", "выпить", "препарат", "что принять"]
-        for w in pill_words:
-            if w in fixed:
-                asks_pills = True
-        if asks_pills:
+        # запрос о лекарствах - отказ и направление к врачу
+        if self.asks_pills(fixed):
             prev = " ".join(self.history)
             result = check_patient(self.vectorizer, self.model, prev + " " + fixed, self.gender, self.age)
             docs = []
@@ -159,6 +175,8 @@ class Assistant:
             for s in result["specialties"]:
                 docs.append(s["doctor"])
                 self.specs.append(s["doctor"])
+            if not docs:
+                docs = ["Терапевта"]
             self.add_msg("Я не врач и не могу советовать таблетки. Без осмотра врача лекарства могут навредить.\n\n"
                          "По вашей жалобе лучше обратиться к: " + ", ".join(docs) + ".\n\n"
                          "Если стало совсем плохо — вызовите скорую (103/112).")
@@ -170,31 +188,22 @@ class Assistant:
         if self.gender == "":
             self.history.append(fixed)
             self.add_msg("Уточните, пожалуйста, ваш пол (Мужской/Женский).")
-            self.page.update()
             return
 
         # уточняющие вопросы про цикл у женщин
-        if self.gender == "Женский":
+        if self.gender == "Женский" and self.age is not None:
             has_preg_symp = False
-            if "живот" in fixed:
-                has_preg_symp = True
-            if "тошнит" in fixed or "тошнота" in fixed:
-                has_preg_symp = True
-            if "сонлив" in fixed:
-                has_preg_symp = True
-            if "задержк" in fixed:
-                has_preg_symp = True
-
-            if has_preg_symp and self.age is not None:
+            for word in PREG_SYMPTOMS:
+                if word in fixed:
+                    has_preg_symp = True
+            if has_preg_symp:
                 if self.age >= 16:
                     self.wait_preg = True
                     self.add_msg("Уточните, когда у вас были последние месячные? Есть ли задержка? (Напишите Да или Нет)")
-                    self.page.update()
                     return
                 elif self.age >= 10:
                     self.wait_cycle = True
                     self.add_msg("Скажите, а месячные у вас уже начались? Они идут прямо сейчас? (Напишите Да или Нет)")
-                    self.page.update()
                     return
 
         # подбор врачей через модуль
@@ -207,34 +216,34 @@ class Assistant:
         topics = get_topics(fixed)
 
         if len(topics) > 0:
-            # по главному симптому даем справку из базы знаний
-            main = topics[0]
-            self.asked_topics.append(main)
-            if main in KNOWLEDGE:
-                k = KNOWLEDGE[main]
-                ans = ""
+            # по главному симптому даем справку из базы знаний (без советов о лекарствах)
+            main_topic = topics[0]
+            if main_topic in KNOWLEDGE:
+                k = KNOWLEDGE[main_topic]
+                answer = ""
                 if "empathy" in k:
-                    ans += get_empathy(main) + "\n\n"
+                    answer = answer + get_empathy(main_topic) + "\n\n"
                 if "danger" in k:
-                    ans += k["danger"] + "\n\n"
-                if "actions" in k:
-                    ans += k["actions"] + "\n\n"
+                    answer = answer + k["danger"] + "\n\n"
+                answer = answer + NO_MEDS_LINE + "\n\n"
                 if "follow_up" in k:
-                    ans += k["follow_up"] + "\n\n"
+                    answer = answer + k["follow_up"] + "\n\n"
                 if "question" in k:
-                    ans += k["question"]
-                self.add_msg(ans)
+                    answer = answer + k["question"]
+                self.add_msg(answer)
             else:
-                self.add_msg("Симптом '" + main + "' требует внимания. Рекомендую обратиться к врачу.")
+                self.add_msg("Симптом '" + main_topic + "' требует внимания. Рекомендую обратиться к врачу.\n\n"
+                             + NO_MEDS_LINE)
             if len(topics) > 1:
                 self.add_msg("Также вы упомянули '" + ", ".join(topics[1:]) + "'. Это может быть связано.")
-            # формулировку рекомендации пишет языковая модель (или шаблон, если Ollama не запущена)
-            self.add_msg(await asyncio.to_thread(generate_text, self.specs[0]))
+            # рекомендацию формулирует языковая модель (или шаблон, если Ollama не запущена)
+            self.add_msg(generate_text(self.specs[0]))
         else:
             spec = self.specs[0]
-            expl = EXPLANATIONS.get(spec, "на основе ваших жалоб")
+            explanation = EXPLANATIONS.get(spec, "на основе ваших жалоб")
             self.add_msg("Понимаю вас. Рекомендован: " + ", ".join(self.specs) +
-                         "\n\nЭто связано с тем, что " + expl + "\n\nЕсть ещё жалобы?")
+                         "\n\nЭто связано с тем, что " + explanation +
+                         "\n\n" + NO_MEDS_LINE + "\n\nЕсть ещё жалобы?")
         self.book_btn.visible = True
         self.page.update()
 
@@ -245,7 +254,6 @@ class Assistant:
         self.age = None
         self.specs = []
         self.history = []
-        self.asked_topics = []
         self.wait_preg = False
         self.wait_cycle = False
         self.book_btn.visible = False
@@ -259,8 +267,10 @@ class Assistant:
         self.chat.controls.append(ft.Row([ft.IconButton(icon=ft.Icons.ARROW_BACK, on_click=self.reset)]))
         self.add_msg("Выберите врача:")
         for spec in self.specs:
-            btn = ft.Button("Выбрать", bgcolor=PRIMARY, color="white",
-                            on_click=lambda e, s=spec: self.show_schedule(s))
+            btn = ft.Button("Выбрать", bgcolor=PRIMARY, color="white")
+            # запоминаем, какого врача выбрали, через небольшой класс-помощник
+            helper = DoctorButton(self, spec)
+            btn.on_click = helper.click
             card = ft.Container(
                 content=ft.Row([ft.Icon(ft.Icons.LOCAL_HOSPITAL, color=PRIMARY),
                                 ft.Column([ft.Text(spec, weight="bold")], expand=True), btn]),
@@ -274,19 +284,18 @@ class Assistant:
         self.chat.controls.append(ft.Row([ft.IconButton(icon=ft.Icons.ARROW_BACK, on_click=self.show_doctors)]))
         dates = []
         for i in range(1, 4):
-            d = datetime.now() + timedelta(days=i)
-            dates.append(d.strftime("%d.%m.%Y"))
-        date_dd = ft.Dropdown(label="Дата", options=[ft.dropdown.Option(d) for d in dates], width=200)
-        time_dd = ft.Dropdown(label="Время",
-                              options=[ft.dropdown.Option(t) for t in ["09:00", "10:30", "14:00"]], width=200)
-
-        def confirm(e):
-            if not date_dd.value or not time_dd.value:
-                self.add_msg("Выберите дату и время.")
-                return
-            self.show_success(doc, date_dd.value, time_dd.value)
-
-        btn = ft.Button("Подтвердить", bgcolor=SUCCESS, color="white", on_click=confirm, width=300)
+            day = datetime.now() + timedelta(days=i)
+            dates.append(day.strftime("%d.%m.%Y"))
+        options_date = []
+        for d in dates:
+            options_date.append(ft.dropdown.Option(d))
+        options_time = []
+        for t in ["09:00", "10:30", "14:00"]:
+            options_time.append(ft.dropdown.Option(t))
+        date_dd = ft.Dropdown(label="Дата", options=options_date, width=200)
+        time_dd = ft.Dropdown(label="Время", options=options_time, width=200)
+        confirm = ConfirmButton(self, doc, date_dd, time_dd)
+        btn = ft.Button("Подтвердить", bgcolor=SUCCESS, color="white", on_click=confirm.click, width=300)
         content = ft.Column([
             ft.Icon(ft.Icons.MEDICAL_SERVICES, color=PRIMARY, size=60),
             ft.Text(doc, size=28, weight="bold", color=PRIMARY),
@@ -300,24 +309,57 @@ class Assistant:
     # экран успеха и скачивание pdf
     def show_success(self, doc, date, time):
         self.chat.controls.clear()
-
-        def download(e):
-            path = make_pdf("Пациент", " ".join(self.history), doc, date, time)
-            if os.name == 'nt':
-                os.startfile(path)
-            else:
-                self.page.launch_url("file:///" + path)
-            self.add_msg("Файл сохранен: " + path)
-
+        download = DownloadButton(self, doc, date, time)
         content = ft.Column([
             ft.Icon(ft.Icons.CHECK_CIRCLE, color=SUCCESS, size=80),
             ft.Text("Вы записаны к " + doc, size=20, weight="bold"),
             ft.Text("Дата: " + date + " в " + time, size=16, color=MUTED),
-            ft.Button("Скачать направление", bgcolor=PRIMARY, color="white", on_click=download),
+            ft.Button("Скачать направление", bgcolor=PRIMARY, color="white", on_click=download.click),
             ft.Button("На главную", bgcolor=SURFACE, color=TEXT, on_click=self.reset)
         ], horizontal_alignment="center", spacing=15)
         self.chat.controls.append(ft.Container(content=content, padding=50))
         self.page.update()
+
+
+# помощники для кнопок: держат нужные данные и передают их методам ассистента
+class DoctorButton:
+    def __init__(self, assistant, spec):
+        self.assistant = assistant
+        self.spec = spec
+
+    def click(self, e=None):
+        self.assistant.show_schedule(self.spec)
+
+
+class ConfirmButton:
+    def __init__(self, assistant, doc, date_dd, time_dd):
+        self.assistant = assistant
+        self.doc = doc
+        self.date_dd = date_dd
+        self.time_dd = time_dd
+
+    def click(self, e=None):
+        if not self.date_dd.value or not self.time_dd.value:
+            self.assistant.add_msg("Выберите дату и время.")
+            return
+        self.assistant.show_success(self.doc, self.date_dd.value, self.time_dd.value)
+
+
+class DownloadButton:
+    def __init__(self, assistant, doc, date, time):
+        self.assistant = assistant
+        self.doc = doc
+        self.date = date
+        self.time = time
+
+    def click(self, e=None):
+        path = make_pdf("Пациент", " ".join(self.assistant.history), self.doc, self.date, self.time)
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            self.assistant.page.launch_url("file:///" + path)
+        self.assistant.add_msg("Файл сохранен: " + path)
+
 
 # запуск приложения
 def main(page: ft.Page):
@@ -326,12 +368,12 @@ def main(page: ft.Page):
     page.window_width = 1000
     page.window_height = 850
     try:
-        vec = joblib.load('tfidf_vectorizer.pkl')
+        vec = joblib.load("tfidf_vectorizer.pkl")
         mod = CatBoostClassifier()
-        mod.load_model('catboost_model.cbm')
-    except Exception as e:
-        page.add(ft.Text("Ошибка загрузки модели: " + str(e) +
-                         "\nСначала запустите: python train_catboost.py", color=DANGER))
+        mod.load_model("catboost_model.cbm")
+    except Exception:
+        page.add(ft.Text("Ошибка загрузки модели.\nСначала запустите: python train_catboost.py",
+                         color=DANGER))
         return
     assistant = Assistant(page, vec, mod)
     sidebar = ft.Container(content=ft.Column([
@@ -352,5 +394,5 @@ def main(page: ft.Page):
     page.add(ft.Row([sidebar, main_area], expand=True))
     assistant.reset()
 
-if __name__ == "__main__":
-    ft.run(main)
+
+ft.run(main)

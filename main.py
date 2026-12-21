@@ -64,22 +64,39 @@ class Assistant:
         self.history = []       # все сообщения пациента
         self.wait_preg = False  # ждем ответ про задержку цикла
         self.wait_cycle = False # ждем ответ про месячные у девочки
+        self.thinking = None    # индикатор "Думаю..."
         self.chat = ft.ListView(expand=True, spacing=15, padding=20, auto_scroll=True)
         self.input = ft.TextField(hint_text="Опишите симптомы...", border=None, expand=True, multiline=True)
         self.book_btn = ft.Button("Записаться к врачу", bgcolor=SUCCESS, color="white", visible=False)
         self.input.on_submit = self.on_send
         self.book_btn.on_click = self.show_doctors
 
+    # убираем индикатор "Думаю...", когда готов ответ
+    def hide_thinking(self):
+        if self.thinking is not None and self.thinking in self.chat.controls:
+            self.chat.controls.remove(self.thinking)
+        self.thinking = None
+
+    # показываем индикатор "Думаю..."
+    def show_thinking(self):
+        self.hide_thinking()
+        ring = ft.ProgressRing(width=16, height=16, color=PRIMARY)
+        bubble = ft.Container(content=ft.Row([ring, ft.Text("Думаю...")]),
+                              bgcolor=SURFACE, padding=15, border_radius=10, width=550)
+        avatar = ft.CircleAvatar(content=ft.Icon(ft.Icons.SUPPORT_AGENT, color="white"),
+                                 bgcolor=PRIMARY, radius=18)
+        self.thinking = ft.Row([avatar, bubble], spacing=10)
+        self.chat.controls.append(self.thinking)
+        self.page.update()
+
     # добавление сообщения в чат
-    def add_msg(self, text, user=False, loading=False):
-        # обычный цвет пузыря
+    def add_msg(self, text, user=False):
+        self.hide_thinking()
         bg = SURFACE
         color = TEXT
         border = None
         if user:
             bg = "#E0F2FE"
-        if loading:
-            text = "Думаю..."
         if "ВНИМАНИЕ" in text:
             bg = "#FEE2E2"
             color = DANGER
@@ -89,11 +106,6 @@ class Assistant:
                               border=border)
         if user:
             row = ft.Row([bubble], alignment="end")
-        elif loading:
-            ring = ft.ProgressRing(width=16, height=16, color=PRIMARY)
-            bubble = ft.Container(content=ft.Row([ring, ft.Text("Думаю...")]),
-                                  bgcolor=SURFACE, padding=15, border_radius=10, width=550)
-            row = ft.Row([bubble], spacing=10)
         else:
             avatar = ft.CircleAvatar(content=ft.Icon(ft.Icons.SUPPORT_AGENT, color="white"),
                                      bgcolor=PRIMARY, radius=18)
@@ -119,10 +131,8 @@ class Assistant:
         if not text:
             return
         self.input.value = ""
-        self.page.update()
         self.add_msg(text, user=True)
-        self.add_msg("", loading=True)
-        self.chat.controls.pop()
+        self.show_thinking()
         fixed = fix_typos(text)
 
         # запоминаем пол и возраст, если пользователь их назвал
@@ -250,6 +260,7 @@ class Assistant:
     # сброс к началу
     def reset(self, e=None):
         self.chat.controls.clear()
+        self.thinking = None
         self.gender = ""
         self.age = None
         self.specs = []
@@ -263,6 +274,7 @@ class Assistant:
     # экран выбора врача
     def show_doctors(self, e=None):
         self.chat.controls.clear()
+        self.thinking = None
         self.book_btn.visible = False
         self.chat.controls.append(ft.Row([ft.IconButton(icon=ft.Icons.ARROW_BACK, on_click=self.reset)]))
         self.add_msg("Выберите врача:")

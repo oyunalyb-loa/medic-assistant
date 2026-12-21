@@ -5,7 +5,8 @@ from catboost import CatBoostClassifier
 from fpdf import FPDF
 import flet as ft
 from knowledge_base import KNOWLEDGE, EXPLANATIONS, get_empathy
-from triage import fix_typos, get_gender, get_age, get_topics, get_red_flag, check_patient
+from triage import fix_typos, get_gender, get_age, get_topics, check_patient
+from red_flags_ext import get_red_flag
 from llm_texts import generate_text
 from fast_route import fast_route
 

@@ -7,6 +7,7 @@ import flet as ft
 from knowledge_base import KNOWLEDGE, EXPLANATIONS, get_empathy
 from triage import fix_typos, get_gender, get_age, get_topics, get_red_flag, check_patient
 from llm_texts import generate_text
+from fast_route import fast_route
 
 # цвета интерфейса
 BG = "#F3F4F6"
@@ -179,12 +180,18 @@ class Assistant:
         # запрос о лекарствах - отказ и направление к врачу
         if self.asks_pills(fixed):
             prev = " ".join(self.history)
-            result = check_patient(self.vectorizer, self.model, prev + " " + fixed, self.gender, self.age)
+            # сначала прямые маршруты по типовым жалобам, потом классификатор
+            quick = fast_route(fixed)
             docs = []
             self.specs = []
-            for s in result["specialties"]:
-                docs.append(s["doctor"])
-                self.specs.append(s["doctor"])
+            if quick is not None:
+                docs.append(quick)
+                self.specs.append(quick)
+            else:
+                result = check_patient(self.vectorizer, self.model, prev + " " + fixed, self.gender, self.age)
+                for s in result["specialties"]:
+                    docs.append(s["doctor"])
+                    self.specs.append(s["doctor"])
             if not docs:
                 docs = ["Терапевта"]
             self.add_msg("Я не врач и не могу советовать таблетки. Без осмотра врача лекарства могут навредить.\n\n"
@@ -216,12 +223,16 @@ class Assistant:
                     self.add_msg("Скажите, а месячные у вас уже начались? Они идут прямо сейчас? (Напишите Да или Нет)")
                     return
 
-        # подбор врачей через модуль
+        # подбор врачей: сначала прямые маршруты, потом классификатор
         prev = " ".join(self.history)
-        result = check_patient(self.vectorizer, self.model, prev + " " + fixed, self.gender, self.age)
+        quick = fast_route(fixed)
         self.specs = []
-        for s in result["specialties"]:
-            self.specs.append(s["doctor"])
+        if quick is not None:
+            self.specs.append(quick)
+        else:
+            result = check_patient(self.vectorizer, self.model, prev + " " + fixed, self.gender, self.age)
+            for s in result["specialties"]:
+                self.specs.append(s["doctor"])
         self.history.append(fixed)
         topics = get_topics(fixed)
 

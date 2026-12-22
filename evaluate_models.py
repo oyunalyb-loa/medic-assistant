@@ -1,3 +1,9 @@
+# -*- coding: utf-8 -*-
+# Оценка трёх способов классификации жалоб: CatBoost + TF-IDF,
+# llama3.1 (Ollama, few-shot) и дообученная ruBERT-tiny.
+# Метрики: Top-1, 95% ДИ Уилсона, Top-3, время, N. Выборка: holdout.csv,
+# классы сбалансированы (не более 100 на специальность).
+
 import time
 import math
 import pandas as pd
@@ -31,9 +37,9 @@ def top3_accuracy(y_true, probs, classes):
 def main():
     print("Загрузка данных...")
     df = pd.read_csv("holdout.csv")
-    df = df.dropna(subset=["desc"])
+    df = df.dropna(subset=["desc", "spec10"])
     texts = df["desc"].astype(str).tolist()
-    y_true = df["spec10"].tolist()
+    y_true = df["spec10"].astype(str).tolist()
 
     # уравниваем классы: берем не более 100 примеров на класс
     counter = Counter(y_true)
@@ -107,14 +113,23 @@ def main():
         tok = AutoTokenizer.from_pretrained("rubert_tiny_med")
         net = AutoModelForSequenceClassification.from_pretrained("rubert_tiny_med")
         net.eval()
-        # порядок меток берем из конфига модели
-        id2label = net.config.id2label
-        labels_order = [id2label[i] for i in range(len(id2label))]
+
+        # порядок меток — из rubert_classes.json (тот же порядок, что в LabelEncoder).
+        # Конфиг модели хранит автогенерированные LABEL_i, поэтому id2label не подходит.
+        try:
+            import json
+            with open("rubert_classes.json", encoding="utf-8") as f:
+                labels_order = json.load(f)
+        except FileNotFoundError:
+            id2label = net.config.id2label
+            labels_order = [id2label[i] for i in range(len(id2label))]
+        print("Классы ruBERT:", labels_order)
+
         hits1, hits3 = 0, 0
         t0 = time.time()
         with torch.no_grad():
             for i in range(len(texts)):
-                enc = tok(texts[i], truncation=True, max_length=128, return_tensors="pt")
+                enc = tok(texts[i], truncation=True, max_length=64, return_tensors="pt")
                 logits = net(**enc).logits[0]
                 top3_idx = logits.argsort(descending=True)[:3]
                 names3 = [labels_order[j] for j in top3_idx]

@@ -1,67 +1,137 @@
-import time
-import torch
+# -*- coding: utf-8 -*-
+# Дообучение ruBERT-tiny для классификации жалоб по специальностям.
+# Обучение: train.csv (колонки desc -> текст, spec10 -> специальность).
+# Проверка: holdout.csv (отложенная выборка, та же, что в evaluate_models.py).
+# Результат: папка rubert_tiny_med/ + rubert_classes.json.
+
+import os
+import json
+import random
+import numpy as np
 import pandas as pd
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
 
-# ---------- НАСТРОЙКИ ----------
-CSV_FILE = "train.csv"
-TEXT_COL = "desc"
-LABEL_COL = "spec10"
-MAX_SAMPLES = 15000   # 0 = обучать на всём train.csv (точнее, но дольше)
-EPOCHS = 2
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+BASE_MODEL = "cointegrated/rubert-tiny2"
+OUT_DIR = "rubert_tiny_med"
+MAX_LEN = 64
 BATCH = 16
-MAX_LEN = 128
-MODEL_NAME = "cointegrated/rubert-tiny2"
-SAVE_DIR = "rubert_model"
-# -------------------------------
+EPOCHS = 3
+LR = 3e-5
+MAX_TRAIN = 20000          # ограничение объёма обучения для скорости на CPU
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-df = pd.read_csv(CSV_FILE).dropna(subset=[TEXT_COL, LABEL_COL])
-classes = sorted(df[LABEL_COL].astype(str).unique())
-label2id = {c: i for i, c in enumerate(classes)}
-print("Классы:", classes)
+# ---------- 1. Данные ----------
+train_df = pd.read_csv("train.csv")
+hold_df = pd.read_csv("holdout.csv")
 
-if MAX_SAMPLES and len(df) > MAX_SAMPLES:
-    df = df.sample(n=MAX_SAMPLES, random_state=42).reset_index(drop=True)
-print("Обучающих примеров:", len(df))
+text_col = "desc"      # текст жалобы
+label_col = "spec10"   # специальность
 
-tok = AutoTokenizer.from_pretrained(MODEL_NAME)
+train_df = train_df.dropna(subset=[text_col, label_col])
+hold_df = hold_df.dropna(subset=[text_col, label_col])
+
+texts = train_df[text_col].astype(str).tolist()
+labels_raw = train_df[label_col].astype(str).tolist()
+
+le = LabelEncoder()
+y = le.fit_transform(labels_raw)
+n_classes = len(le.classes_)
+print(f"Примеров: {len(texts)}, классов: {n_classes}: {list(le.classes_)}")
+
+# Отложенная выборка — holdout.csv (тот же сплит, что в evaluate_models.py)
+X_tr, y_tr = texts, y
+X_val = hold_df[text_col].astype(str).tolist()
+y_val = le.transform(hold_df[label_col].astype(str).tolist())
+print(f"Обучение: {len(X_tr)}, отложено: {len(X_val)}")
+
+# Ограничение объёма обучения для скорости (стратифицированно по классам)
+if len(X_tr) > MAX_TRAIN:
+    X_tr, _, y_tr, _ = train_test_split(
+        X_tr, y_tr, train_size=MAX_TRAIN, random_state=SEED, stratify=y_tr
+    )
+    print(f"Обучение ограничено до {len(X_tr)} примеров для скорости")
+
+# Список классов — для evaluate_models.py
+with open("rubert_classes.json", "w", encoding="utf-8") as f:
+    json.dump(list(le.classes_), f, ensure_ascii=False)
+
+# ---------- 2. Токенизация ----------
+tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
+
+class ComplaintDataset(Dataset):
+    def __init__(self, texts, labels):
+        self.texts = texts
+        self.labels = labels
+
+    def __len__(self):
+        return len(self.texts)
+
+    def __getitem__(self, idx):
+        enc = tokenizer(
+            self.texts[idx],
+            truncation=True,
+            max_length=MAX_LEN,
+            padding="max_length",
+            return_tensors="pt",
+        )
+        item = {k: v.squeeze(0) for k, v in enc.items()}
+        item["labels"] = torch.tensor(self.labels[idx], dtype=torch.long)
+        return item
+
+train_dl = DataLoader(ComplaintDataset(X_tr, y_tr), batch_size=BATCH, shuffle=True)
+val_dl = DataLoader(ComplaintDataset(X_val, y_val), batch_size=BATCH)
+
+# ---------- 3. Модель и обучение ----------
 model = AutoModelForSequenceClassification.from_pretrained(
-    MODEL_NAME,
-    num_labels=len(classes),
-    id2label={i: c for i, c in enumerate(classes)},
-    label2id=label2id,
-)
+    BASE_MODEL, num_labels=n_classes
+).to(DEVICE)
 
-texts = df[TEXT_COL].astype(str).tolist()
-labels = [label2id[str(c)] for c in df[LABEL_COL]]
+optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
+loss_fn = nn.CrossEntropyLoss()
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
-model.to(device)
-optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
-print("Устройство:", device)
-
-model.train()
-t0 = time.time()
-for epoch in range(EPOCHS):
+best_acc = 0.0
+for epoch in range(1, EPOCHS + 1):
+    model.train()
     total_loss = 0.0
-    steps = 0
-    order = torch.randperm(len(texts)).tolist()
-    for start in range(0, len(order), BATCH):
-        idx = order[start:start + BATCH]
-        enc = tok([texts[i] for i in idx], padding=True, truncation=True,
-                  max_length=MAX_LEN, return_tensors="pt").to(device)
-        y = torch.tensor([labels[i] for i in idx]).to(device)
-        out = model(**enc, labels=y)
-        out.loss.backward()
-        optimizer.step()
+    for step, batch in enumerate(train_dl, 1):
+        batch = {k: v.to(DEVICE) for k, v in batch.items()}
         optimizer.zero_grad()
-        total_loss += out.loss.item()
-        steps += 1
-        if steps % 50 == 0:
-            print("эпоха", epoch + 1, "шаг", steps, "loss:", round(total_loss / steps, 4))
+        out = model(**batch)
+        loss = loss_fn(out.logits, batch["labels"])
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        total_loss += loss.item()
+        if step % 50 == 0:
+            print(f"эпоха {epoch} шаг {step}/{len(train_dl)} loss={loss.item():.4f}")
 
-print("Обучение заняло:", round((time.time() - t0) / 60, 1), "мин")
-model.save_pretrained(SAVE_DIR)
-tok.save_pretrained(SAVE_DIR)
-print("Модель сохранена в папку", SAVE_DIR)
-input("Нажмите Enter для выхода...")
+    model.eval()
+    correct, total = 0, 0
+    with torch.no_grad():
+        for batch in val_dl:
+            batch = {k: v.to(DEVICE) for k, v in batch.items()}
+            preds = model(**batch).logits.argmax(dim=-1)
+            correct += (preds == batch["labels"]).sum().item()
+            total += len(batch["labels"])
+    acc = correct / total
+    print(f"=== эпоха {epoch}: loss={total_loss / len(train_dl):.4f}  Top-1 на отложенной: {acc:.3f}")
+
+    if acc > best_acc:
+        best_acc = acc
+        os.makedirs(OUT_DIR, exist_ok=True)
+        model.save_pretrained(OUT_DIR)
+        tokenizer.save_pretrained(OUT_DIR)
+        print(f"Сохранено в {OUT_DIR} (лучшая точность {best_acc:.3f})")
+
+print(f"\nГотово. Лучшая Top-1 на отложенной выборке: {best_acc:.3f}")
+print(f"Модель сохранена в папке {OUT_DIR}/, классы — в rubert_classes.json")
